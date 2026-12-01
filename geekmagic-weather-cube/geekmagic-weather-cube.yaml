@@ -1,0 +1,742 @@
+# =====================================================================
+#  GeekMagic SmallTV Ultra — Home Assistant outdoor weather cube
+#  FULL file: paste it as a whole into ESPHome Builder → GeekMagic Ultra → Edit
+#
+#  Screens (rotate every 10 s): clock, temperature, pressure, wind, air quality,
+#  + alert screen, + incoming messages (esphome.geekmagic_ultra_show_message).
+#  Backlight follows the outdoor light level.
+# =====================================================================
+
+substitutions:
+  name: geekmagic-ultra
+  friendly_name: "GeekMagic Weather"
+  # Alert thresholds — change them here
+  ice_t_min: "-3"        # ice risk: temperature from…
+  ice_t_max: "2"         # …to (°C)
+  ice_spread: "2"        # and dew point closer than this many °C
+  wind_gust: "10"        # strong wind: gusts from (m/s)
+  pm25_poor: "25"        # poor air: PM2.5 from (µg/m³)
+
+  # Your location (for sunrise/sunset and the night icon) — example: Greenwich, set your own
+  latitude: "51.48°"
+  longitude: "0.00°"
+
+  # Your Home Assistant entities — replace with your own IDs
+  e_temp: sensor.outdoor_temperature
+  e_hum: sensor.outdoor_humidity
+  e_press: sensor.outdoor_pressure            # hPa
+  e_press_mmhg: sensor.outdoor_pressure_mmhg  # optional second unit
+  e_wind: sensor.outdoor_wind_speed           # m/s
+  e_gust: sensor.outdoor_wind_gust            # m/s
+  e_wind_dir: sensor.outdoor_wind_direction   # text, e.g. "159.0° — SSE"
+  e_precip: sensor.outdoor_precipitation      # mm
+  e_rain: binary_sensor.outdoor_rain          # on while it rains
+  e_lux: sensor.outdoor_illuminance           # lx
+  e_pm1: sensor.air_quality_pm1
+  e_pm25: sensor.air_quality_pm2_5
+  e_pm4: sensor.air_quality_pm4
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+esp8266:
+  board: esp12e          # ESP-12F, 4 MB flash
+
+logger:
+  level: INFO
+
+api:
+  encryption:
+    key: !secret api_key        # lives in secrets.yaml
+  # Messages from Home Assistant / Telegram.
+  # Home Assistant gets the action esphome.geekmagic_ultra_show_message
+  actions:
+    - action: show_message
+      variables:
+        title: string        # header, e.g. "Telegram"
+        sender: string       # who sent it (can be empty)
+        message: string      # the text itself
+        seconds: int         # how long to show it (0 = 60 s)
+      then:
+        - lambda: |-
+            id(msg_title) = title;
+            id(msg_sender) = sender;
+            id(msg_text) = message;
+            id(msg_secs) = seconds > 0 ? seconds : 60;
+            id(msg_start) = millis();
+            id(bl_level) = -1;                       // brightness is recalculated from light later
+            auto call = id(backlight).turn_on();
+            call.set_brightness(1.0f);
+            call.perform();
+        - component.update: disp
+    - action: clear_message
+      then:
+        - lambda: "id(msg_secs) = 0;"
+        - component.update: disp
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "${name} AP"
+    password: !secret ap_password   # lives in secrets.yaml
+
+captive_portal:
+
+globals:
+  - id: page
+    type: int
+    initial_value: "0"
+  - id: p_hist               # pressure over the last 3 h (19 points, one every 10 min)
+    type: std::array<float, 19>
+  - id: p_n
+    type: int
+    initial_value: "0"
+  - id: t_min                # today's min/max temperature (reset at midnight)
+    type: float
+    initial_value: "NAN"
+  - id: t_max
+    type: float
+    initial_value: "NAN"
+  - id: alert_mask           # bits: 1 ice, 2 wind, 4 rain, 8 air
+    type: int
+    initial_value: "0"
+  - id: bl_level             # current backlight step (0 night, 1 dusk, 2 day)
+    type: int
+    initial_value: "-1"
+  - id: msg_title            # incoming message
+    type: std::string
+  - id: msg_sender
+    type: std::string
+  - id: msg_text
+    type: std::string
+  - id: msg_start
+    type: uint32_t
+    initial_value: "0"
+  - id: msg_secs
+    type: int
+    initial_value: "0"
+
+# Rotate screens every 10 seconds
+interval:
+  - interval: 10s
+    then:
+      - lambda: |-
+          // --- alerts ---
+          float T = id(ws_temp).state, RH = id(ws_hum).state, G = id(ws_gust).state, pm = id(pm25).state;
+          float dew = NAN;
+          if (!std::isnan(T) && !std::isnan(RH) && RH > 0) {
+            float g = logf(RH / 100.0f) + 17.62f * T / (243.12f + T);
+            dew = 243.12f * g / (17.62f - g);
+          }
+          int m = 0;
+          if (!std::isnan(dew) && T >= ${ice_t_min} && T <= ${ice_t_max} && (T - dew) < ${ice_spread}) m |= 1;
+          if (!std::isnan(G) && G >= ${wind_gust}) m |= 2;
+          if (id(ws_rain).state) m |= 4;
+          if (!std::isnan(pm) && pm > ${pm25_poor}) m |= 8;
+          bool fresh = (m & ~id(alert_mask)) != 0;     // a new alert has appeared
+          id(alert_mask) = m;
+          // --- next screen: 5 regular + the alert screen when there are alerts ---
+          if (fresh) {
+            id(page) = 5;
+          } else {
+            int n = m ? 6 : 5;
+            id(page) = (id(page) + 1) % n;
+          }
+      - component.update: disp
+  - interval: 2s
+    then:
+      - if:
+          condition:
+            lambda: "return id(msg_secs) > 0;"
+          then:
+            - lambda: |-
+                if (millis() - id(msg_start) >= (uint32_t) id(msg_secs) * 1000UL) id(msg_secs) = 0;
+            - component.update: disp
+  - interval: 10min
+    then:
+      - lambda: |-
+          float p = id(ws_press).state;
+          if (std::isnan(p)) return;
+          auto &h = id(p_hist);
+          for (int i = 0; i < 18; i++) h[i] = h[i + 1];
+          h[18] = p;
+          if (id(p_n) < 19) id(p_n)++;
+
+# ---------------------------------------------------------------------
+#  Hardware (official config: devices.esphome.io/devices/geekmagic-ultra)
+# ---------------------------------------------------------------------
+spi:
+  clk_pin: GPIO14
+  mosi_pin: GPIO13
+  interface: hardware
+  id: spihwd
+
+output:
+  - platform: esp8266_pwm
+    pin: GPIO05
+    frequency: 1000 Hz
+    id: pwm_output
+    inverted: true
+
+light:
+  - platform: monochromatic
+    output: pwm_output
+    id: backlight
+    name: "Backlight"
+    default_transition_length: 1s
+    gamma_correct: 1.0          # so that 20% really is 20%, not almost 0
+    restore_mode: ALWAYS_ON
+
+# ---------------------------------------------------------------------
+#  Fonts: Inter, same as on the CYD. Large sizes get only the glyphs they need (saves flash).
+# ---------------------------------------------------------------------
+font:
+  - file: "gfonts://Inter@700"
+    id: f_clock
+    size: 64
+    bpp: 4
+    glyphs: "0123456789:"
+  - file: "gfonts://Inter@700"
+    id: f_big
+    size: 52
+    bpp: 4
+    glyphs: "0123456789.-°C"
+  - file: "gfonts://Inter@700"
+    id: f34
+    size: 34
+    bpp: 4
+    glyphs: "0123456789.-°"
+  - file: "gfonts://Inter@700"
+    id: f20
+    size: 20
+    bpp: 4
+    # Small fonts include Cyrillic and Latvian letters so incoming messages render in those languages too
+    glyphs: &glyphs ' !"#$%&''()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~°·µ³АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюяĀāČčĒēĢģĪīĶķĻļŅņŠšŪūŽž«»—–…'
+  - file: "gfonts://Inter@600"
+    id: f16
+    size: 16
+    bpp: 4
+    glyphs: *glyphs
+  - file: "gfonts://Inter@600"
+    id: f13
+    size: 13
+    bpp: 4
+    glyphs: *glyphs
+
+graph:
+  - id: g_temp
+    sensor: ws_temp
+    duration: 24h
+    width: 200
+    height: 30
+    border: false
+    color: c_orange
+    min_range: 2
+
+  - id: g_press
+    sensor: ws_press
+    duration: 24h
+    width: 200
+    height: 30
+    border: false
+    color: c_teal
+    min_range: 5
+
+color:
+  - { id: c_orange, hex: FF9800 }
+  - { id: c_teal,   hex: "009688" }
+
+sun:
+  id: sun_local
+  time_id: ha_time
+  latitude: ${latitude}
+  longitude: ${longitude}
+
+time:
+  - platform: homeassistant
+    id: ha_time
+    on_time:
+      - hours: 0
+        minutes: 0
+        seconds: 0
+        then:
+          - lambda: |-
+              id(t_min) = id(ws_temp).state;
+              id(t_max) = id(ws_temp).state;
+
+# ---------------------------------------------------------------------
+#  Display
+# ---------------------------------------------------------------------
+display:
+  - id: disp
+    platform: mipi_spi
+    model: ST7789V
+    spi_id: spihwd
+    dimensions:
+      height: 240
+      width: 240
+      offset_height: 0
+      offset_width: 0
+    dc_pin: GPIO00
+    reset_pin: GPIO02
+    buffer_size: 12.5%        # ESP8266: the screen is drawn in parts
+    invert_colors: true
+    color_depth: 16
+    color_order: BGR
+    spi_mode: mode3
+    data_rate: 40000000
+    rotation: 0°
+    auto_clear_enabled: false
+    update_interval: 10s
+    lambda: |-
+      const Color BG(255, 255, 255), BORDER(0xB6, 0xB6, 0xAA), TXT(0, 0, 0), MUTED(0x49, 0x49, 0x55);
+      const Color SUN(0xFF, 0xB3, 0x00), CLOUD(0xB4, 0xB2, 0xA9), DARK(0x6D, 0x6D, 0x72), DROP(0x21, 0x96, 0xF3);
+      const Color ARROW(0x15, 0x65, 0xC0);
+      const float PI_F = 3.14159265f;
+
+      auto fmt = [](float v, const char *f) -> std::string {
+        if (std::isnan(v)) return "--";
+        char b[40];
+        snprintf(b, sizeof(b), f, v);
+        return b;
+      };
+      auto pr = [&](int x, int y, font::Font *f, Color c, TextAlign a, const std::string &t) {
+        it.print(x, y, f, c, a, t.c_str(), BG);
+      };
+
+      // --- weather icon from pressure (same as on the CYD), s = scale ---
+      bool night = id(sun_local).elevation() < 0;
+      auto wx_icon = [&](int cx, int cy, float s, float P) -> const char * {
+        auto sun = [&](int x, int y, int r) {
+          if (night) {
+            it.filled_circle(x, y, r + 2, DARK);
+            it.filled_circle(x + r / 2 + 2, y - r / 2 - 1, r + 1, BG);
+            return;
+          }
+          it.filled_circle(x, y, r, SUN);
+          for (int k = 0; k < 8; k++) {
+            float a = k * PI_F / 4.0f;
+            it.line(x + cosf(a) * (r + 3 * s), y + sinf(a) * (r + 3 * s),
+                    x + cosf(a) * (r + 6 * s), y + sinf(a) * (r + 6 * s), SUN);
+          }
+        };
+        auto cloud = [&](int x, int y, Color c) {
+          it.filled_circle(x - 7 * s, y + 2 * s, 5 * s, c);
+          it.filled_circle(x, y - 2 * s, 7 * s, c);
+          it.filled_circle(x + 7 * s, y + 2 * s, 5 * s, c);
+          it.filled_rectangle(x - 7 * s, y + 2 * s, 15 * s, 6 * s, c);
+        };
+        if (std::isnan(P)) return "";
+        if (P >= 1025) { sun(cx, cy, 7 * s); return "Clear"; }
+        if (P >= 1015) { sun(cx + 5 * s, cy - 5 * s, 5 * s); cloud(cx - 2 * s, cy + 3 * s, CLOUD); return "Fair"; }
+        if (P >= 1005) { cloud(cx, cy, CLOUD); return "Change"; }
+        cloud(cx, cy - 3 * s, DARK);
+        if (P >= 990) {
+          for (int k = -1; k <= 1; k++)
+            it.line(cx + k * 6 * s + 1, cy + 8 * s, cx + k * 6 * s - 1, cy + 13 * s, DROP);
+          return "Rain";
+        }
+        it.filled_triangle(cx + 1 * s, cy + 5 * s, cx - 4 * s, cy + 12 * s, cx, cy + 12 * s, SUN);
+        it.filled_triangle(cx - 1 * s, cy + 11 * s, cx + 3 * s, cy + 11 * s, cx - 3 * s, cy + 16 * s, SUN);
+        return "Storm";
+      };
+
+      float T = id(ws_temp).state, RH = id(ws_hum).state, P = id(ws_press).state;
+      float V = id(ws_wind).state, G = id(ws_gust).state;
+
+      it.fill(BG);
+
+      // ================= INCOMING MESSAGE (on top of every screen) =================
+      if (id(msg_secs) > 0) {
+        const Color TG(0x22, 0x9E, 0xD9), W(255, 255, 255), W2(0xE3, 0xF2, 0xFB);
+        it.filled_rectangle(0, 0, 240, 50, TG);
+        it.filled_triangle(16, 24, 40, 13, 34, 38, W);          // paper plane
+        it.filled_triangle(16, 24, 34, 38, 28, 29, W);
+        it.print(50, 8, id(f20), W, TextAlign::TOP_LEFT, id(msg_title).empty() ? "Message" : id(msg_title).c_str(), TG);
+        std::string sub = id(msg_sender);
+        auto now = id(ha_time).now();
+        if (now.is_valid()) sub += (sub.empty() ? "" : " · ") + now.strftime("%H:%M");
+        it.print(50, 31, id(f13), W2, TextAlign::TOP_LEFT, sub.c_str(), TG);
+
+        // word wrap: try the large font first, fall back to a smaller one if it doesn't fit
+        auto wrap = [&](font::Font *f, int maxw) {
+          std::vector<std::string> lines;
+          std::string para, cur;
+          const std::string &src = id(msg_text);
+          size_t pos = 0;
+          while (pos <= src.size()) {
+            size_t nl = src.find('\n', pos);
+            para = src.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+            cur.clear();
+            size_t i = 0;
+            while (i <= para.size()) {
+              size_t sp = para.find(' ', i);
+              std::string word = para.substr(i, sp == std::string::npos ? std::string::npos : sp - i);
+              std::string test = cur.empty() ? word : cur + " " + word;
+              int x1, y1, w, h;
+              it.get_text_bounds(0, 0, test.c_str(), f, TextAlign::TOP_LEFT, &x1, &y1, &w, &h);
+              if (w > maxw && !cur.empty()) { lines.push_back(cur); cur = word; }
+              else cur = test;
+              if (sp == std::string::npos) break;
+              i = sp + 1;
+            }
+            lines.push_back(cur);
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+          }
+          return lines;
+        };
+        font::Font *f = id(f20);
+        int lh = 24, maxl = 6;
+        auto lines = wrap(f, 204);
+        if ((int) lines.size() > maxl) { f = id(f16); lh = 19; maxl = 8; lines = wrap(f, 204); }
+        for (int i = 0; i < (int) lines.size() && i < maxl; i++) {
+          std::string ln = lines[i];
+          if (i == maxl - 1 && (int) lines.size() > maxl) ln += "...";
+          pr(18, 62 + i * lh, f, TXT, TextAlign::TOP_LEFT, ln);
+        }
+
+        // remaining-time bar
+        float left = 1.0f - (float) (millis() - id(msg_start)) / (id(msg_secs) * 1000.0f);
+        left = std::min(1.0f, std::max(0.0f, left));
+        it.filled_rectangle(18, 218, 204, 4, Color(0xE0, 0xE0, 0xE0));
+        it.filled_rectangle(18, 218, (int) (204 * left), 4, TG);
+
+      } else if (id(page) == 0) {
+        // ================= 1. CLOCK + 4 CELLS =================
+        auto now = id(ha_time).now();
+        if (now.is_valid()) {
+          pr(120, 18, id(f_clock), TXT, TextAlign::TOP_CENTER, now.strftime("%H:%M"));
+          pr(120, 90, id(f16), MUTED, TextAlign::TOP_CENTER, now.strftime("%a %d.%m"));
+        }
+        it.horizontal_line(20, 120, 200, BORDER);
+        it.vertical_line(120, 128, 102, BORDER);
+        it.horizontal_line(20, 178, 200, BORDER);
+
+        // [1] sky from pressure + temperature
+        const char *word = wx_icon(36, 150, 1.0f, P);
+        pr(56, 136, id(f20), TXT, TextAlign::TOP_LEFT, fmt(T, "%.1f°"));
+        pr(56, 158, id(f13), MUTED, TextAlign::TOP_LEFT, word);
+
+        // [2] drop filled by humidity level
+        {
+          const int dcx = 139, top = 137, dcy = 151, r = 7;
+          float lvl = std::isnan(RH) ? 0 : std::min(1.0f, std::max(0.0f, RH / 100.0f));
+          int fill_y = (dcy + r) - (int) (lvl * (dcy + r - top));
+          for (int yy = top; yy <= dcy + r; yy++) {
+            float hw = 0;
+            if (yy <= dcy) hw = (float) (yy - top) / (dcy - top) * r;
+            int dy = yy - dcy;
+            if (dy * dy <= r * r) hw = std::max(hw, sqrtf((float) (r * r - dy * dy)));
+            int w = (int) hw;
+            it.horizontal_line(dcx - w, yy, 2 * w + 1, yy >= fill_y ? DROP : Color(0xBB, 0xDE, 0xFB));
+          }
+        }
+        pr(156, 136, id(f20), TXT, TextAlign::TOP_LEFT, fmt(RH, "%.0f %%"));
+        pr(156, 158, id(f13), MUTED, TextAlign::TOP_LEFT, "Humidity");
+
+        // [3] mini compass + wind
+        {
+          const std::string &ds = id(ws_wind_dir).state;
+          bool has_dir = !ds.empty() && isdigit((unsigned char) ds[0]);
+          bool calm = std::isnan(V) || V < 0.3f;
+          std::string dir = ds;
+          size_t sp = dir.find_last_of(' ');
+          if (sp != std::string::npos) dir = dir.substr(sp + 1);
+          const int cx = 36, cy = 204, r = 11;
+          it.circle(cx, cy, r, BORDER);
+          if (!calm && has_dir) {
+            float a = (strtof(ds.c_str(), nullptr) + 180.0f) * PI_F / 180.0f;
+            float dx = sinf(a), dy = -cosf(a);
+            int hx = cx + dx * (r - 2), hy = cy + dy * (r - 2);
+            int tx = cx - dx * (r - 3), ty = cy - dy * (r - 3);
+            it.line(tx, ty, hx, hy, ARROW);
+            it.line(tx + 1, ty, hx + 1, hy, ARROW);
+            int bx = hx - dx * 6, by = hy - dy * 6;
+            it.filled_triangle(hx, hy, bx - dy * 4, by + dx * 4, bx + dy * 4, by - dx * 4, ARROW);
+          }
+          pr(56, 190, id(f20), TXT, TextAlign::TOP_LEFT, fmt(V, "%.1f"));
+          pr(56, 212, id(f13), MUTED, TextAlign::TOP_LEFT, calm ? std::string("Calm") : "m/s · " + dir);
+        }
+
+        // [4] sunrise / sunset
+        {
+          const int cx = 139, cy = 202;
+          if (night) {
+            it.filled_circle(cx, cy, 9, DARK);
+            it.filled_circle(cx + 5, cy - 4, 8, BG);
+          } else {
+            it.filled_circle(cx, cy, 5, SUN);
+            for (int k = 0; k < 8; k++) {
+              float a = k * PI_F / 4.0f;
+              it.line(cx + cosf(a) * 7, cy + sinf(a) * 7, cx + cosf(a) * 10, cy + sinf(a) * 10, SUN);
+            }
+          }
+          pr(156, 190, id(f20), TXT, TextAlign::TOP_LEFT, night ? id(sunrise_t).state : id(sunset_t).state);
+          pr(156, 212, id(f13), MUTED, TextAlign::TOP_LEFT, night ? "Sunrise" : "Sunset");
+        }
+
+      } else if (id(page) == 1) {
+        // ================= 2. TEMPERATURE + GRAPH =================
+        it.filled_circle(22, 22, 6, id(c_orange));
+        pr(34, 12, id(f20), TXT, TextAlign::TOP_LEFT, "Temperature");
+        pr(18, 44, id(f_big), TXT, TextAlign::TOP_LEFT, fmt(T, "%.1f°C"));
+        float feels = T;
+        if (!std::isnan(T) && !std::isnan(V) && T <= 10.0f && V * 3.6f > 4.8f) {
+          float v16 = powf(V * 3.6f, 0.16f);
+          feels = 13.12f + 0.6215f * T - 11.37f * v16 + 0.3965f * T * v16;
+        }
+        float dew = NAN;
+        if (!std::isnan(T) && !std::isnan(RH) && RH > 0) {
+          float g = logf(RH / 100.0f) + 17.62f * T / (243.12f + T);
+          dew = 243.12f * g / (17.62f - g);
+        }
+        // Feels / Dew / Humidity — larger, one line each
+        pr(20, 104, id(f20), MUTED, TextAlign::TOP_LEFT, fmt(feels, "Feels %.0f °C"));
+        pr(20, 130, id(f20), MUTED, TextAlign::TOP_LEFT, fmt(dew, "Dew %.1f °C"));
+        pr(20, 158, id(f16), MUTED, TextAlign::TOP_LEFT,
+           fmt(id(t_min), "Min %.1f") + fmt(id(t_max), " · Max %.1f"));
+
+        // thermometer as on the CYD: column by temperature (-20…+30), colour by range
+        {
+          const int x = 192, y = 100;                       // tube 11x52, bulb r=10
+          Color col = std::isnan(T) ? BORDER : T < 0 ? Color(0x1E, 0x88, 0xE5) : T < 15 ? Color(0x43, 0xA0, 0x47)
+                    : T < 25 ? Color(0xFB, 0x8C, 0x00) : Color(0xE5, 0x39, 0x35);
+          it.rectangle(x, y, 11, 52, MUTED);
+          float lvl = std::isnan(T) ? 0 : std::min(1.0f, std::max(0.0f, (T + 20.0f) / 50.0f));
+          int hh = 3 + (int) (lvl * 46);
+          it.filled_rectangle(x + 3, y + 52 - hh, 5, hh, col);
+          it.filled_circle(x + 5, y + 60, 10, col);
+          it.circle(x + 5, y + 60, 10, MUTED);
+          for (int k = 0; k < 4; k++) it.horizontal_line(x + 14, y + 6 + k * 11, 5, MUTED);
+        }
+
+        it.graph(20, 180, id(g_temp), id(c_orange));
+        it.horizontal_line(20, 212, 200, BORDER);
+        pr(20, 216, id(f13), MUTED, TextAlign::TOP_LEFT, "24 h");
+        pr(220, 216, id(f13), MUTED, TextAlign::TOP_RIGHT, "now");
+
+      } else if (id(page) == 2) {
+        // ================= 3. PRESSURE =================
+        it.filled_circle(22, 22, 6, Color(0x00, 0x96, 0x88));
+        pr(34, 12, id(f20), TXT, TextAlign::TOP_LEFT, "Pressure");
+        std::string pv = fmt(P, "%.0f");
+        pr(18, 44, id(f_big), TXT, TextAlign::TOP_LEFT, pv);
+        {
+          int x1, y1, w, h;
+          it.get_text_bounds(18, 44, pv.c_str(), id(f_big), TextAlign::TOP_LEFT, &x1, &y1, &w, &h);
+          pr(26 + w, 74, id(f16), MUTED, TextAlign::TOP_LEFT, "hPa");
+        }
+        pr(20, 106, id(f20), MUTED, TextAlign::TOP_LEFT, fmt(id(ws_press_mmhg).state, "%.0f mmHg"));
+        // 3-hour trend (collected on the cube: one point every 10 min)
+        if (id(p_n) >= 19) {
+          float d = id(p_hist)[18] - id(p_hist)[0];
+          char tb[40];
+          if (fabsf(d) < 0.5f) snprintf(tb, sizeof(tb), "Steady %+.1f / 3 h", d);
+          else snprintf(tb, sizeof(tb), "%s %+.1f / 3 h", d > 0 ? "Rising" : "Falling", d);
+          pr(20, 134, id(f16), MUTED, TextAlign::TOP_LEFT, tb);
+        } else {
+          pr(20, 134, id(f13), MUTED, TextAlign::TOP_LEFT, "Trend: collecting...");
+        }
+        const char *pw = wx_icon(198, 62, 2.2f, P);
+        pr(198, 98, id(f16), MUTED, TextAlign::TOP_CENTER, pw);
+        it.graph(20, 180, id(g_press), id(c_teal));
+        it.horizontal_line(20, 212, 200, BORDER);
+        pr(20, 216, id(f13), MUTED, TextAlign::TOP_LEFT, "24 h");
+        pr(220, 216, id(f13), MUTED, TextAlign::TOP_RIGHT, "now");
+
+      } else if (id(page) == 3) {
+        // ================= 4. WIND =================
+        it.filled_circle(22, 22, 6, Color(0x00, 0xBC, 0xD4));
+        pr(34, 12, id(f20), TXT, TextAlign::TOP_LEFT, "Wind");
+
+        const std::string &ds = id(ws_wind_dir).state;     // "159.0° — SSE"
+        bool has_dir = !ds.empty() && isdigit((unsigned char) ds[0]);
+        bool calm = std::isnan(V) || V < 0.3f;           // calm: vane is still, direction doesn't matter
+        float deg = has_dir ? strtof(ds.c_str(), nullptr) : NAN;
+        std::string dir = ds;
+        size_t sp = dir.find_last_of(' ');
+        if (sp != std::string::npos) dir = dir.substr(sp + 1);
+
+        const int cx = 70, cy = 106, r = 42;
+        it.circle(cx, cy, r, BORDER);
+        it.circle(cx, cy, r - 1, BORDER);
+        pr(cx, cy - r - 4, id(f13), MUTED, TextAlign::BOTTOM_CENTER, "N");
+        if (calm) {
+          pr(cx, cy - 11, id(f20), MUTED, TextAlign::TOP_CENTER, "Calm");
+        } else if (has_dir) {
+          // the arrow points WHERE the wind blows to (meteorological direction + 180°)
+          float a = (deg + 180.0f) * PI_F / 180.0f;
+          float dx = sinf(a), dy = -cosf(a);
+          int hx = cx + dx * (r - 6), hy = cy + dy * (r - 6);
+          int tx = cx - dx * (r - 8), ty = cy - dy * (r - 8);
+          for (int o = -1; o <= 1; o++) {
+            it.line(tx + o, ty, hx + o, hy, ARROW);
+            it.line(tx, ty + o, hx, hy + o, ARROW);
+          }
+          int bx = hx - dx * 16, by = hy - dy * 16;
+          it.filled_triangle(hx, hy, bx - dy * 9, by + dx * 9, bx + dy * 9, by - dx * 9, ARROW);
+        }
+        if (!calm) pr(cx, cy + r + 8, id(f20), TXT, TextAlign::TOP_CENTER, dir);
+
+        pr(130, 64, id(f34), TXT, TextAlign::TOP_LEFT, fmt(V, "%.1f"));
+        pr(130, 104, id(f16), MUTED, TextAlign::TOP_LEFT, (has_dir && !calm) ? fmt(deg, "m/s · %.0f°") : "m/s");
+        pr(130, 128, id(f16), MUTED, TextAlign::TOP_LEFT, fmt(G, "Gust %.1f"));
+        // bottom row: Beaufort scale from gusts, as on the CYD
+        it.horizontal_line(20, 186, 200, BORDER);
+        {
+          static const float blim[] = {0.3, 1.6, 3.4, 5.5, 8.0, 10.8, 13.9, 17.2, 20.8, 24.5, 28.5, 32.7};
+          static const char *bn[] = {"Calm", "Light air", "Light breeze", "Gentle breeze", "Moderate", "Fresh",
+                                     "Strong", "Near gale", "Gale", "Strong gale", "Storm", "Violent", "Hurricane"};
+          int bft = 0;
+          if (!std::isnan(G)) while (bft < 12 && G >= blim[bft]) bft++;
+          char bt[40];
+          snprintf(bt, sizeof(bt), "%d Bft · %s", bft, bn[bft]);
+          pr(20, 192, id(f16), TXT, TextAlign::TOP_LEFT, bt);
+          for (int i = 0; i < 12; i++) {
+            int bh = 2 + (18 * i) / 11;
+            it.filled_rectangle(20 + i * 17, 230 - bh, 13, bh, i < bft ? Color(0xFF, 0x57, 0x22) : Color(0xD3, 0xD1, 0xC7));
+          }
+        }
+
+      } else if (id(page) == 5) {
+        // ================= 6. ALERTS (shown only when there are any) =================
+        float dew = NAN;
+        if (!std::isnan(T) && !std::isnan(RH) && RH > 0) {
+          float g = logf(RH / 100.0f) + 17.62f * T / (243.12f + T);
+          dew = 243.12f * g / (17.62f - g);
+        }
+        struct A { int bit; const char *title; std::string detail; Color col; };
+        const A all[] = {
+          {1, "Ice risk", fmt(T, "T %.1f°") + fmt(dew, " · Dew %.1f°"), Color(0x1E, 0x88, 0xE5)},
+          {2, "Strong wind", fmt(G, "Gust %.1f m/s"), Color(0xF5, 0x7C, 0x00)},
+          {4, "Rain", fmt(id(ws_precip).state, "%.1f mm"), Color(0x03, 0x9B, 0xE5)},
+          {8, "Air: Poor", fmt(id(pm25).state, "PM2.5 %.1f µg/m³"), Color(0xE5, 0x39, 0x35)},
+        };
+        int y = 10;
+        for (const auto &a : all) {
+          if (!(id(alert_mask) & a.bit)) continue;
+          it.filled_rectangle(10, y, 220, 50, a.col);
+          const Color W(255, 255, 255);
+          it.print(20, y + 5, id(f20), W, TextAlign::TOP_LEFT, a.title, a.col);
+          it.print(20, y + 29, id(f13), W, TextAlign::TOP_LEFT, a.detail.c_str(), a.col);
+          y += 56;
+        }
+        if (y == 10) pr(120, 110, id(f16), MUTED, TextAlign::TOP_CENTER, "No alerts");
+
+      } else {
+        // ================= 5. AIR QUALITY (PM2.5, European EAQI bands) =================
+        float v = id(pm25).state;
+        static const float lim[] = {0, 10, 20, 25, 50, 75, 100};
+        static const char *names[] = {"Good", "Fair", "Moderate", "Poor", "Very poor", "Extremely poor"};
+        static const Color cols[] = {Color(0x43, 0xA0, 0x47), Color(0x8B, 0xC3, 0x4A), Color(0xFD, 0xD8, 0x35),
+                                     Color(0xFB, 0x8C, 0x00), Color(0xE5, 0x39, 0x35), Color(0x7B, 0x1F, 0xA2)};
+        int b = 0;
+        if (!std::isnan(v)) while (b < 5 && v > lim[b + 1]) b++;
+
+        it.filled_circle(22, 22, 6, cols[b]);
+        pr(34, 12, id(f20), TXT, TextAlign::TOP_LEFT, "Air quality");
+
+        // large value + units
+        std::string val = fmt(v, "%.1f");
+        pr(18, 44, id(f_big), TXT, TextAlign::TOP_LEFT, val);
+        int x1, y1, w, h;
+        it.get_text_bounds(18, 44, val.c_str(), id(f_big), TextAlign::TOP_LEFT, &x1, &y1, &w, &h);
+        pr(26 + w, 74, id(f16), MUTED, TextAlign::TOP_LEFT, "µg/m³");
+
+        // "particles" on the right, as on the CYD
+        {
+          const Color PC(0x88, 0x87, 0x80);
+          const int x = 196, y = 12;
+          it.filled_circle(x + 4, y + 10, 3, PC);  it.filled_circle(x + 18, y + 5, 4, PC);
+          it.filled_circle(x + 14, y + 20, 5, PC); it.filled_circle(x + 27, y + 18, 3, PC);
+          it.filled_circle(x + 3, y + 27, 4, PC);  it.filled_circle(x + 25, y + 31, 2, PC);
+        }
+
+        // rating in a coloured badge
+        if (!std::isnan(v)) {
+          std::string lbl = std::string("PM2.5 · ") + names[b];
+          it.get_text_bounds(0, 0, lbl.c_str(), id(f16), TextAlign::TOP_LEFT, &x1, &y1, &w, &h);
+          it.filled_rectangle(20, 108, w + 16, 26, cols[b]);
+          Color fg = (b >= 4) ? Color(255, 255, 255) : TXT;
+          it.print(28, 112, id(f16), fg, TextAlign::TOP_LEFT, lbl.c_str(), cols[b]);
+        }
+
+        // PM1 and PM4 on one line
+        pr(20, 148, id(f16), MUTED, TextAlign::TOP_LEFT,
+           fmt(id(pm1).state, "PM1 %.1f") + fmt(id(pm4).state, " · PM4 %.1f"));
+
+        // horizontal 6-colour scale + marker for the current value
+        const int sx = 20, sy = 200, sw = 33;
+        for (int i = 0; i < 6; i++) it.filled_rectangle(sx + i * sw + (i ? 1 : 0), sy, sw - (i ? 1 : 0), 12, cols[i]);
+        if (!std::isnan(v)) {
+          float frac = std::min(1.0f, std::max(0.0f, (v - lim[b]) / (lim[b + 1] - lim[b])));
+          int mx = sx + b * sw + (int) (frac * (sw - 1));
+          it.filled_triangle(mx, sy - 2, mx - 6, sy - 12, mx + 6, sy - 12, TXT);
+        }
+        pr(sx, sy + 16, id(f13), MUTED, TextAlign::TOP_LEFT, "Good");
+        pr(sx + 6 * sw, sy + 16, id(f13), MUTED, TextAlign::TOP_RIGHT, "Poor");
+      }
+
+# ---------------------------------------------------------------------
+#  Data from Home Assistant (entity IDs are set in substitutions at the top)
+# ---------------------------------------------------------------------
+sensor:
+  - platform: homeassistant
+    id: ws_temp
+    entity_id: "${e_temp}"
+    on_value:
+      - lambda: |-
+          if (std::isnan(x)) return;
+          if (std::isnan(id(t_min)) || x < id(t_min)) id(t_min) = x;
+          if (std::isnan(id(t_max)) || x > id(t_max)) id(t_max) = x;
+  - { platform: homeassistant, id: ws_hum,   entity_id: "${e_hum}" }
+  - { platform: homeassistant, id: ws_press, entity_id: "${e_press}" }
+  - { platform: homeassistant, id: ws_press_mmhg, entity_id: "${e_press_mmhg}" }
+  - { platform: homeassistant, id: ws_wind,  entity_id: "${e_wind}" }
+  - { platform: homeassistant, id: ws_gust,  entity_id: "${e_gust}" }
+  - { platform: homeassistant, id: ws_precip, entity_id: "${e_precip}" }
+  # Backlight from outdoor light: night 20%, dusk 60%, day 100%
+  - platform: homeassistant
+    id: ws_lux
+    entity_id: "${e_lux}"
+    on_value:
+      - lambda: |-
+          if (std::isnan(x)) return;
+          int lvl = id(bl_level);                    // hysteresis, so it doesn't flicker at the edges
+          if (lvl < 0) lvl = x < 5 ? 0 : x < 80 ? 1 : 2;
+          else if (lvl == 0 && x > 10) lvl = x < 80 ? 1 : 2;
+          else if (lvl == 1 && x < 5) lvl = 0;
+          else if (lvl == 1 && x > 120) lvl = 2;
+          else if (lvl == 2 && x < 50) lvl = x < 5 ? 0 : 1;
+          if (lvl == id(bl_level)) return;
+          id(bl_level) = lvl;
+          auto call = id(backlight).turn_on();
+          call.set_brightness(lvl == 0 ? 0.2f : lvl == 1 ? 0.6f : 1.0f);
+          call.perform();
+  - platform: wifi_signal
+    name: "WiFi signal"
+    update_interval: 60s
+  - platform: uptime
+    name: "Uptime"
+
+  # --- air quality station ---
+  - { platform: homeassistant, id: pm1,  entity_id: "${e_pm1}" }
+  - { platform: homeassistant, id: pm25, entity_id: "${e_pm25}" }
+  - { platform: homeassistant, id: pm4,  entity_id: "${e_pm4}" }
+
+text_sensor:
+  - { platform: sun, id: sunrise_t, sun_id: sun_local, type: sunrise, format: "%H:%M" }
+  - { platform: sun, id: sunset_t,  sun_id: sun_local, type: sunset,  format: "%H:%M" }
+  - { platform: homeassistant, id: ws_wind_dir, entity_id: "${e_wind_dir}" }
+
+binary_sensor:
+  - platform: homeassistant
+    id: ws_rain
+    entity_id: "${e_rain}"
